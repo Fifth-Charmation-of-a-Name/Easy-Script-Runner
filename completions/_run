@@ -1,0 +1,12 @@
+#compdef run
+# zsh completion for `run`
+_arguments -s \
+  '(-n --no-compile --skip-compile)'{-n,--no-compile,--skip-compile}'[skip compiling, reuse the existing binary]' \
+  '(-f --flags)'{-f,--flags}'[extra compiler/interpreter flags]:flags: ' \
+  '--clean[delete the compiled file]' \
+  '--no-art[hide the ASCII art banner]' \
+  '(-l --list)'{-l,--list}'[list supported languages]' \
+  '(-h --help)'{-h,--help}'[show help]' \
+  '(-V --version)'{-V,--version}'[show version]' \
+  '1:source file:_files' \
+  '*:program arguments:_files'

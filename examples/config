@@ -1,0 +1,34 @@
+# run config  ->  ~/.config/run/config
+#
+# Two kinds of lines. Everything after a leading '#' is a comment.
+#
+# 1) Default flags, applied every time you run that language:
+#
+#      flags.c   = -Wall -Wextra -O2
+#      flags.cpp = -std=c++20 -Wall
+#
+# 2) Add or override a language:
+#
+#      ext | label | compile command | artifact | run command
+#
+#    Leave the compile command and artifact empty for interpreted languages.
+#    Placeholders:
+#      {file}   full path to the source file
+#      {dir}    the folder it lives in
+#      {name}   file name without the extension
+#      {art}    the compiled output (the "artifact" column)
+#      {flags}  flags from `flags.<ext>` plus whatever you pass with --flags
+#
+#    Program arguments are appended to the run command automatically.
+
+flags.c   = -Wall
+flags.cpp = -std=c++20 -Wall
+
+# An interpreted language (no compile step):
+# fish | Fish | | | fish {file}
+
+# A compiled language:
+# d | D · dmd | dmd {file} -of={art} {flags} | {dir}/{name} | {art}
+
+# Override a built-in, e.g. use clang instead of gcc for C:
+# c | C · clang | clang {file} -o {art} {flags} -lm | {dir}/{name} | {art}

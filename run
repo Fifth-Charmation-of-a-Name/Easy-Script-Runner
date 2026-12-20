@@ -1,0 +1,556 @@
+#!/usr/bin/env bash
+# Script Runner - `run file.ext [args]`: compile (if needed) and run a source file,
+# picking the right toolchain from the extension.
+#
+# https://github.com/YOUR_NAME/script-runner
+
+VERSION="1.0.0"
+
+if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  echo "run: needs bash 4 or newer (you have ${BASH_VERSION:-unknown})." >&2
+  echo "     On macOS: brew install bash" >&2
+  exit 1
+fi
+
+# '&' in replacement strings is special in bash 5.2+; we want it literal.
+shopt -u patsub_replacement 2>/dev/null
+
+MIN_MS=${RUN_MIN_MS:-900}
+
+# ---------- terminal size ----------
+cols=${RUN_COLS:-$(tput cols 2>/dev/null)}
+case $cols in '' | *[!0-9]*) cols=80 ;; esac
+[ "$cols" -lt 20 ] && cols=20
+
+# ---------- styling (only when writing to a real terminal) ----------
+ANIM=0; B=""; D=""; R=""; RED=""; GRN=""; CYN=""; YEL=""; MAG=""
+if [ -t 1 ]; then
+  ANIM=1
+  if [ -z "${NO_COLOR:-}" ]; then
+    B=$'\e[1m'; D=$'\e[2m'; R=$'\e[0m'
+    RED=$'\e[38;5;203m'; GRN=$'\e[38;5;114m'; CYN=$'\e[38;5;81m'
+    YEL=$'\e[38;5;221m'; MAG=$'\e[38;5;177m'
+  fi
+fi
+
+# widths that adapt to the terminal
+RW=$((cols - 4)); [ "$RW" -gt 44 ] && RW=44; [ "$RW" -lt 8 ] && RW=8
+TRACK=$((cols - 27)); [ "$TRACK" -gt 28 ] && TRACK=28; [ "$TRACK" -lt 6 ] && TRACK=0
+
+# ---------- cleanup ----------
+BUILD_PID=""; LOGF=""
+# shellcheck disable=SC2329  # invoked via trap below
+cleanup() {
+  [ "$ANIM" -eq 1 ] && printf '\e[?25h'
+  [ -n "$BUILD_PID" ] && kill "$BUILD_PID" 2>/dev/null
+  [ -n "$LOGF" ] && rm -f "$LOGF"
+  return 0
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# ---------- small helpers ----------
+if [ -n "${EPOCHREALTIME:-}" ]; then
+  now_ms() { local t=${EPOCHREALTIME/[.,]/}; echo $((t / 1000)); }
+else
+  now_ms() { echo $(($(date +%s%N) / 1000000)); }
+fi
+fmt_ms() { printf '%d.%02ds' $(($1 / 1000)) $(($1 % 1000 / 10)); }
+rule() { local i; printf '  %s' "$D"; for ((i = 0; i < RW; i++)); do printf '─'; done; printf '%s\n' "$R"; }
+trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; printf '%s' "$s"; }
+die() { printf '\n  %s✗%s %s\n\n' "$RED" "$R" "$*" >&2; exit 1; }
+
+# ======================================================================
+#  Language table
+#    def <ext> <label> <compile cmd> <artifact> <run cmd>
+#  Placeholders: {file} source path, {dir} its folder, {name} base name,
+#  {art} the compiled artifact, {flags} your --flags.
+#  Leave compile/artifact empty for interpreted languages.
+# ======================================================================
+declare -A L_LABEL L_COMPILE L_ART L_RUN L_FLAGS ART_WORD
+def() { L_LABEL[$1]=$2; L_COMPILE[$1]=$3; L_ART[$1]=$4; L_RUN[$1]=$5; }
+
+def c     "C · gcc"        'gcc {file} -o {art} {flags} -lm' '{dir}/{name}' '{art}'
+def cpp   "C++ · g++"      'g++ {file} -o {art} {flags}'     '{dir}/{name}' '{art}'
+def cc    "C++ · g++"      'g++ {file} -o {art} {flags}'     '{dir}/{name}' '{art}'
+def cxx   "C++ · g++"      'g++ {file} -o {art} {flags}'     '{dir}/{name}' '{art}'
+def rs    "Rust · rustc"   'rustc {file} -o {art} {flags}'   '{dir}/{name}' '{art}'
+def swift "Swift · swiftc" 'swiftc {file} -o {art} {flags}'  '{dir}/{name}' '{art}'
+def java  "Java · javac"   'javac -d {root} -sourcepath {root} -cp {root} {flags} {file}' '{root}/{pkgpath}{name}.class' 'java -cp {root} {main}'
+def kt    "Kotlin"         'kotlinc {file} -include-runtime -d {art} {flags}' '{dir}/{name}.jar' 'java -jar {art}'
+def go    "Go"             '' '' 'go run {flags} {file}'
+def zig   "Zig"            '' '' 'zig run {flags} {file} --'
+def py    "Python"         '' '' 'python3 {flags} {file}'
+def js    "Node.js"        '' '' 'node {flags} {file}'
+def mjs   "Node.js"        '' '' 'node {flags} {file}'
+def ts    "TypeScript"     '' '' 'tsx {flags} {file}'
+def sh    "Bash"           '' '' 'bash {flags} {file}'
+def bash  "Bash"           '' '' 'bash {flags} {file}'
+def zsh   "Zsh"            '' '' 'zsh {flags} {file}'
+def rb    "Ruby"           '' '' 'ruby {flags} {file}'
+def php   "PHP"            '' '' 'php {flags} {file}'
+def pl    "Perl"           '' '' 'perl {flags} {file}'
+def lua   "Lua"            '' '' 'lua {flags} {file}'
+def dart  "Dart"           '' '' 'dart run {flags} {file}'
+def jl    "Julia"          '' '' 'julia {flags} {file}'
+def r     "R"              '' '' 'Rscript {flags} {file}'
+
+ART_WORD=([c]=C [cpp]="C++" [cc]="C++" [cxx]="C++" [rs]=RUST [swift]=SWIFT [java]=JAVA
+  [kt]=KOTLIN [go]=GO [zig]=ZIG [py]=PYTHON [js]=NODE [mjs]=NODE [ts]=TS [sh]=BASH
+  [bash]=BASH [zsh]=ZSH [rb]=RUBY [php]=PHP [pl]=PERL [lua]=LUA [dart]=DART [jl]=JULIA [r]=R)
+
+# Install hints for the "tool not found" message.
+declare -A HINT=(
+  [gcc]="sudo apt install build-essential" [g++]="sudo apt install build-essential"
+  [javac]="sudo apt install default-jdk" [java]="sudo apt install default-jre"
+  [python3]="sudo apt install python3" [node]="sudo apt install nodejs"
+  [tsx]="npm install -g tsx" [rustc]="sudo apt install rustc" [go]="sudo apt install golang-go"
+  [ruby]="sudo apt install ruby" [php]="sudo apt install php-cli" [perl]="sudo apt install perl"
+  [lua]="sudo apt install lua5.4" [bash]="sudo apt install bash" [zsh]="sudo apt install zsh"
+  [kotlinc]="sudo snap install kotlin --classic" [swiftc]="https://swift.org/install"
+  [zig]="sudo snap install zig --classic --beta" [dart]="https://dart.dev/get-dart"
+  [julia]="https://julialang.org/downloads" [Rscript]="sudo apt install r-base"
+)
+
+# ---------- user config:  ext | label | compile | artifact | run ----------
+CONFIG_FILE=${RUN_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/run/config}
+load_config() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  local line e label comp art rn n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line=$(trim "$line")
+    case $line in
+      '' | '#'*) continue ;;
+      flags.*=*)
+        e=$(trim "${line%%=*}"); e=${e#flags.}; e=${e#.}
+        L_FLAGS[${e,,}]=$(trim "${line#*=}") ;;
+      *'|'*)
+        IFS='|' read -r e label comp art rn <<<"$line"
+        e=$(trim "$e"); e=${e#.}; rn=$(trim "$rn")
+        if [ -z "$e" ] || [ -z "$rn" ]; then
+          printf 'run: %s:%d: needs at least an extension and a run command\n' "$CONFIG_FILE" "$n" >&2
+          continue
+        fi
+        def "${e,,}" "$(trim "$label")" "$(trim "$comp")" "$(trim "$art")" "$rn" ;;
+      *) printf 'run: %s:%d: could not parse line\n' "$CONFIG_FILE" "$n" >&2 ;;
+    esac
+  done <"$CONFIG_FILE"
+}
+load_config
+
+# ======================================================================
+#  ASCII art: the language name in a big font (6 rows) or a compact one
+#  (3 rows), whichever fits the terminal. Plain text, no colors.
+# ======================================================================
+# shellcheck disable=SC2034  # the font arrays are read through indirection
+{
+LG_A=(" █████╗ " "██╔══██╗" "███████║" "██╔══██║" "██║  ██║" "╚═╝  ╚═╝")
+LG_B=("██████╗ " "██╔══██╗" "██████╔╝" "██╔══██╗" "██████╔╝" "╚═════╝ ")
+LG_C=(" ██████╗" "██╔════╝" "██║     " "██║     " "╚██████╗" " ╚═════╝")
+LG_D=("██████╗ " "██╔══██╗" "██║  ██║" "██║  ██║" "██████╔╝" "╚═════╝ ")
+LG_E=("███████╗" "██╔════╝" "█████╗  " "██╔══╝  " "███████╗" "╚══════╝")
+LG_F=("███████╗" "██╔════╝" "█████╗  " "██╔══╝  " "██║     " "╚═╝     ")
+LG_G=(" ██████╗ " "██╔════╝ " "██║  ███╗" "██║   ██║" "╚██████╔╝" " ╚═════╝ ")
+LG_H=("██╗  ██╗" "██║  ██║" "███████║" "██╔══██║" "██║  ██║" "╚═╝  ╚═╝")
+LG_I=("██╗" "██║" "██║" "██║" "██║" "╚═╝")
+LG_J=("     ██╗" "     ██║" "     ██║" "██   ██║" "╚█████╔╝" " ╚════╝ ")
+LG_K=("██╗  ██╗" "██║ ██╔╝" "█████╔╝ " "██╔═██╗ " "██║  ██╗" "╚═╝  ╚═╝")
+LG_L=("██╗     " "██║     " "██║     " "██║     " "███████╗" "╚══════╝")
+LG_M=("███╗   ███╗" "████╗ ████║" "██╔████╔██║" "██║╚██╔╝██║" "██║ ╚═╝ ██║" "╚═╝     ╚═╝")
+LG_N=("███╗   ██╗" "████╗  ██║" "██╔██╗ ██║" "██║╚██╗██║" "██║ ╚████║" "╚═╝  ╚═══╝")
+LG_O=(" ██████╗ " "██╔═══██╗" "██║   ██║" "██║   ██║" "╚██████╔╝" " ╚═════╝ ")
+LG_P=("██████╗ " "██╔══██╗" "██████╔╝" "██╔═══╝ " "██║     " "╚═╝     ")
+LG_R=("██████╗ " "██╔══██╗" "██████╔╝" "██╔══██╗" "██║  ██║" "╚═╝  ╚═╝")
+LG_S=("███████╗" "██╔════╝" "███████╗" "╚════██║" "███████║" "╚══════╝")
+LG_T=("████████╗" "╚══██╔══╝" "   ██║   " "   ██║   " "   ██║   " "   ╚═╝   ")
+LG_U=("██╗   ██╗" "██║   ██║" "██║   ██║" "██║   ██║" "╚██████╔╝" " ╚═════╝ ")
+LG_V=("██╗   ██╗" "██║   ██║" "██║   ██║" "╚██╗ ██╔╝" " ╚████╔╝ " "  ╚═══╝  ")
+LG_W=("██╗    ██╗" "██║    ██║" "██║ █╗ ██║" "██║███╗██║" "╚███╔███╔╝" " ╚══╝╚══╝ ")
+LG_X=("██╗  ██╗" "╚██╗██╔╝" " ╚███╔╝ " " ██╔██╗ " "██╔╝ ██╗" "╚═╝  ╚═╝")
+LG_Y=("██╗   ██╗" "╚██╗ ██╔╝" " ╚████╔╝ " "  ╚██╔╝  " "   ██║   " "   ╚═╝   ")
+LG_Z=("███████╗" "╚══███╔╝" "  ███╔╝ " " ███╔╝  " "███████╗" "╚══════╝")
+LG_PLUS=("       " "  ██╗  " "██████╗" "╚═██╔═╝" "  ╚═╝  " "       ")
+
+MG_A=("╔═╗" "╠═╣" "╩ ╩")
+MG_B=("╔╗ " "╠╩╗" "╚═╝")
+MG_C=("╔═╗" "║  " "╚═╝")
+MG_D=("╔╦╗" " ║║" "═╩╝")
+MG_E=("╔═╗" "║╣ " "╚═╝")
+MG_F=("╔═╗" "╠╣ " "╩  ")
+MG_G=("╔═╗" "║ ╦" "╚═╝")
+MG_H=("╦ ╦" "╠═╣" "╩ ╩")
+MG_I=("╦" "║" "╩")
+MG_J=(" ╦" " ║" "╚╝")
+MG_K=("╦╔═" "╠╩╗" "╩ ╩")
+MG_L=("╦  " "║  " "╩═╝")
+MG_M=("╔╦╗" "║║║" "╩ ╩")
+MG_N=("╔╗╔" "║║║" "╝╚╝")
+MG_O=("╔═╗" "║ ║" "╚═╝")
+MG_P=("╔═╗" "╠═╝" "╩  ")
+MG_R=("╦═╗" "╠╦╝" "╩╚═")
+MG_S=("╔═╗" "╚═╗" "╚═╝")
+MG_T=("╔╦╗" " ║ " " ╩ ")
+MG_U=("╦ ╦" "║ ║" "╚═╝")
+MG_V=("╦  ╦" "╚╗╔╝" " ╚╝ ")
+MG_W=("╦ ╦" "║║║" "╚╩╝")
+MG_X=("═╗ ╦" "╔╩╦╝" "╩ ╚═")
+MG_Y=("╦ ╦" "╚╦╝" " ╩ ")
+MG_Z=("══╗" "╔═╝" "╚══")
+MG_PLUS=(" ╻ " "╺╋╸" " ╹ ")
+}
+
+# compose <LG|MG> <rows> <word>: glue the letters together, row by row
+compose() {
+  local pre=$1 rows=$2 word=$3 r i ch ref line
+  for ((r = 0; r < rows; r++)); do
+    line=""
+    for ((i = 0; i < ${#word}; i++)); do
+      ch=${word:i:1}
+      [ "$ch" = "+" ] && ch=PLUS
+      ref="${pre}_${ch}[$r]"
+      line+="${!ref}"
+    done
+    printf '  %s\n' "$line"
+  done
+}
+
+# word_in_font <word>: true if every letter has art
+word_in_font() {
+  local w=$1 i ch ref
+  [ -n "$w" ] && [ "${#w}" -le 8 ] || return 1
+  for ((i = 0; i < ${#w}; i++)); do
+    ch=${w:i:1}; [ "$ch" = "+" ] && ch=PLUS
+    ref="LG_${ch}[0]"
+    [ -n "${!ref:-}" ] || return 1
+  done
+}
+
+# banner <word>
+banner() {
+  [ -n "${RUN_NO_ART:-}" ] && { printf '\n'; return; }
+  local LC_ALL=C.UTF-8 # so ${#var} counts characters, not bytes
+  local word=$1 out first spec pre rows spaced
+  [ -n "$word" ] || { printf '\n'; return; }
+  printf '\n'
+  for spec in "LG 6" "MG 3"; do
+    read -r pre rows <<<"$spec"
+    out=$(compose "$pre" "$rows" "$word")
+    first=${out%%$'\n'*}
+    if [ "${#first}" -le $((cols - 2)) ]; then
+      printf '%s\n' "$out"
+      return
+    fi
+  done
+  spaced=$(printf '%s' "$word" | sed 's/./& /g; s/ $//')
+  printf '  ▐ %s ▌\n' "$spaced"
+}
+
+# ======================================================================
+#  help / list / version
+# ======================================================================
+show_help() {
+  banner RUN
+  printf '\n  %sUsage%s\n    run <file> [options] [program args...]\n\n' "$B" "$R"
+  printf '  %sOptions%s\n' "$B" "$R"
+  printf '    %s-n, --no-compile%s       skip compiling and reuse the existing binary\n' "$CYN" "$R"
+  printf '    %s    --skip-compile%s     same as --no-compile\n' "$CYN" "$R"
+  printf '    %s-f, --flags "<flags>"%s  extra flags for the compiler/interpreter\n' "$CYN" "$R"
+  printf '    %s    --clean%s            delete the compiled file and exit\n' "$CYN" "$R"
+  printf '    %s    --no-art%s           hide the ASCII art banner\n' "$CYN" "$R"
+  printf '    %s-l, --list%s             show supported languages and their commands\n' "$CYN" "$R"
+  printf '    %s-h, --help%s             show this help\n' "$CYN" "$R"
+  printf '    %s-V, --version%s          show the version\n\n' "$CYN" "$R"
+  printf '  %sExamples%s\n' "$B" "$R"
+  printf '    run print.c                      %s# compile, then run%s\n' "$D" "$R"
+  printf '    run print.c --no-compile         %s# already compiled? just run%s\n' "$D" "$R"
+  printf '    run add.py 6 5                   %s# program arguments%s\n' "$D" "$R"
+  printf '    run add.java --no-compile 6 5    %s# both together%s\n' "$D" "$R"
+  printf '    run main.c -f "-O2 -Wall"        %s# compiler flags%s\n' "$D" "$R"
+  printf '    run main.c --clean               %s# remove the binary%s\n\n' "$D" "$R"
+  printf '  %sLanguages%s\n' "$B" "$R"
+  printf '%s\n' "$(printf '%s\n' "${!L_LABEL[@]}" | sort | tr '\n' ' ')" | fold -s -w $((cols - 6)) | sed 's/^/    /'
+  printf '\n  %sConfig%s  %s%s%s\n' "$B" "$R" "$D" "$CONFIG_FILE" "$R"
+  printf '    add languages or default flags there (see README)\n\n'
+}
+
+show_list() {
+  local LC_ALL=C.UTF-8 # so ${#var} counts characters, not bytes
+  local e lbl pad
+  printf '\n'
+  for e in $(printf '%s\n' "${!L_LABEL[@]}" | sort); do
+    lbl=${L_LABEL[$e]}
+    printf -v pad '%*s' $((16 - ${#lbl})) ''
+    printf '  %s.%-6s%s %s%s %s%s%s\n' "$CYN" "$e" "$R" "$lbl" "$pad" "$D" \
+      "${L_COMPILE[$e]:+${L_COMPILE[$e]}  →  }${L_RUN[$e]}" "$R"
+  done
+  printf '\n'
+}
+
+# ======================================================================
+#  argument parsing
+# ======================================================================
+file=""; skip=0; do_clean=0; user_flags=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h | --help) show_help; exit 0 ;;
+    -V | --version) echo "run $VERSION"; exit 0 ;;
+    -l | --list) show_list; exit 0 ;;
+    -n | --no-compile | --skip-compile) skip=1; shift ;;
+    --clean) do_clean=1; shift ;;
+    --no-art) RUN_NO_ART=1; shift ;;
+    -f | --flags)
+      [ $# -ge 2 ] || die "$1 needs a value, e.g. $1 \"-O2 -Wall\""
+      user_flags="$user_flags $2"; shift 2 ;;
+    --flags=*) user_flags="$user_flags ${1#--flags=}"; shift ;;
+    --) shift; [ -z "$file" ] && [ $# -gt 0 ] && { file=$1; shift; }; break ;;
+    -*)
+      [ -z "$file" ] && die "unknown option: $1  (try: run --help)"
+      break ;; # after the file, unknown dashes belong to your program
+    *)
+      if [ -z "$file" ]; then file=$1; shift; else break; fi ;;
+  esac
+done
+
+if [ -z "$file" ]; then
+  printf 'Usage: run <file> [options] [program args...]   (run --help for more)\n' >&2
+  exit 1
+fi
+[ -f "$file" ] || die "$file not found"
+
+abs=$(realpath "$file")
+dir=$(dirname "$abs")
+base=$(basename "$abs")
+name=${base%.*}
+case $base in *.*) ext=${base##*.} ;; *) ext="" ;; esac
+ext=${ext,,}
+
+if [ -z "$ext" ] || [ -z "${L_RUN[$ext]+x}" ]; then
+  die "don't know how to run ${ext:+.$ext }files.
+    Supported: $(printf '%s\n' "${!L_LABEL[@]}" | sort | tr '\n' ' ')
+    Add your own in $CONFIG_FILE (see: run --help)"
+fi
+
+label=${L_LABEL[$ext]}
+compile_tpl=${L_COMPILE[$ext]}
+run_tpl=${L_RUN[$ext]}
+
+# default flags from config, then --flags
+read -ra FLAGW <<<"${L_FLAGS[$ext]:-} $user_flags"
+
+# sub <template>: replace {file} {dir} {name} {art}
+sub() {
+  local w=$1
+  w=${w//\{file\}/$abs}; w=${w//\{dir\}/$dir}; w=${w//\{name\}/$name}; w=${w//\{art\}/$art}
+  w=${w//\{root\}/$root}; w=${w//\{main\}/$main}; w=${w//\{pkgpath\}/$pkgpath}
+  printf '%s' "$w"
+}
+
+# Defaults: the "root" is the file's own folder and the main class is its name.
+# For Java files with a `package`, java_setup works out the real source root:
+#   .../src/com/ex/App.java  +  package com.ex;  ->  root = .../src
+# so the .class lands right next to the .java file.
+root=$dir; main=$name; pkgpath=""; pkg=""; pkg_mismatch=0
+java_setup() {
+  pkg=$(sed -nE 's/^[[:space:]]*package[[:space:]]+([A-Za-z0-9_.$]+)[[:space:]]*;.*/\1/p' "$abs" | head -n 1)
+  [ -n "$pkg" ] || return 0
+  local pp=${pkg//./\/}
+  main="$pkg.$name"
+  pkgpath="$pp/"
+  if [[ $dir == */"$pp" ]]; then
+    root=${dir%"/$pp"}
+    [ -n "$root" ] || root=/
+  else
+    pkg_mismatch=1 # folder doesn't match the package: output goes to $dir/$pp/
+  fi
+}
+[ "$ext" = java ] && java_setup
+
+art=""
+[ -n "${L_ART[$ext]}" ] && art=$(sub "${L_ART[$ext]}")
+
+# expand <template>: fill the EXP array (split on spaces, then substitute,
+# so paths with spaces stay intact)
+expand() {
+  EXP=()
+  local words w
+  read -ra words <<<"$1"
+  for w in "${words[@]}"; do
+    if [ "$w" = "{flags}" ]; then
+      [ ${#FLAGW[@]} -gt 0 ] && EXP+=("${FLAGW[@]}")
+    else
+      EXP+=("$(sub "$w")")
+    fi
+  done
+}
+
+# ---------- --clean ----------
+if [ "$do_clean" -eq 1 ]; then
+  if [ -z "$art" ]; then
+    printf '\n  %s•%s nothing to clean, %s files aren'"'"'t compiled\n\n' "$YEL" "$R" ".$ext"
+  elif [ -f "$art" ]; then
+    rm -f -- "$art"
+    # Java: also remove nested/inner classes (Name$Inner.class)
+    [ "$ext" = java ] && rm -f -- "${art%.class}"'$'*.class
+    printf '\n  %s✓%s removed %s\n\n' "$GRN" "$R" "$(basename "$art")"
+  else
+    printf '\n  %s•%s nothing to clean, %s doesn'"'"'t exist\n\n' "$YEL" "$R" "$(basename "$art")"
+  fi
+  exit 0
+fi
+
+# ---------- checks ----------
+need_tool() {
+  command -v "$1" >/dev/null 2>&1 && return 0
+  printf '\n  %s✗%s %s%s%s not found.\n' "$RED" "$R" "$B" "$1" "$R" >&2
+  [ -n "${HINT[$1]:-}" ] && printf '    install it with: %s%s%s\n' "$CYN" "${HINT[$1]}" "$R" >&2
+  printf '\n' >&2
+  exit 127
+}
+
+java_check() {
+  local pc
+  pc=$(sed -nE 's/^[[:space:]]*public[[:space:]]+((final|abstract|strictfp)[[:space:]]+)*(class|interface|enum|record)[[:space:]]+([A-Za-z0-9_$]+).*/\4/p' "$abs" | head -n 1)
+  if [ -n "$pc" ] && [ "$pc" != "$name" ]; then
+    die "the public class is '$pc' but the file is '$base'.
+    Java needs them to match: rename the file to $pc.java (or the class to $name)."
+  fi
+}
+
+# ---------- header ----------
+header() {
+  local w=${ART_WORD[$ext]:-}
+  if [ -z "$w" ]; then
+    w=$(printf '%s' "$ext" | tr '[:lower:]' '[:upper:]')
+    word_in_font "$w" || w=""
+  fi
+  banner "$w"
+  local shown="$*" max=$((cols - 12))
+  [ "${#shown}" -gt "$max" ] && [ "$max" -gt 4 ] && shown="${shown:0:max-1}…"
+  printf '\n  %s▶%s %s%s%s  %s%s%s\n' "$MAG" "$R" "$B" "$base" "$R" "$D" "$label" "$R"
+  # flags only matter when compiling, or for interpreted languages
+  if [ ${#FLAGW[@]} -gt 0 ] && { [ -z "$compile_tpl" ] || [ "$skip" -eq 0 ]; }; then
+    printf '    %sflags:%s %s\n' "$D" "$R" "${FLAGW[*]}"
+  fi
+  [ -n "$shown" ] && printf '    %sargs:%s %s\n' "$D" "$R" "$shown"
+  rule
+}
+
+# draw <tick> <frame> <label> <elapsed-ms>
+# Indeterminate indicator: a block bouncing back and forth in a track.
+draw() {
+  local tick=$1 frame=$2 lbl=$3 el=$4
+  local w=$TRACK bw period p j bar=""
+  if [ "$w" -gt 0 ]; then
+    bw=$((w / 4)); [ "$bw" -lt 2 ] && bw=2; [ "$bw" -gt 6 ] && bw=6
+    period=$((2 * (w - bw)))
+    p=$(((tick / 2) % period))
+    [ "$p" -ge $((w - bw)) ] && p=$((period - p))
+    for ((j = 0; j < w; j++)); do
+      if ((j >= p && j < p + bw)); then bar+="${CYN}█${R}"; else bar+="${D}·${R}"; fi
+    done
+    bar+="  "
+  fi
+  printf '\r\e[2K  %s%s%s %s%s%s  %s%s%s%s' \
+    "$CYN" "$frame" "$R" "$B" "$lbl" "$R" "$bar" "$D" "$(fmt_ms "$el")" "$R"
+}
+
+# build <artifact> <command...>
+build() {
+  local out=$1
+  shift
+
+  if [ "$skip" -eq 1 ]; then
+    [ -e "$out" ] || die "$(basename "$out") doesn't exist yet, run without --no-compile first"
+    printf '  %s⏭  compile skipped%s %s(using existing %s)%s\n' "$YEL" "$R" "$D" "$(basename "$out")" "$R"
+    return
+  fi
+
+  [ -e "$out" ] && printf '  %s⚠ %s already exists, overwriting%s\n' "$YEL" "$(basename "$out")" "$R"
+
+  local t0 tdone="" el running i=0 rc
+  local frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+  LOGF=$(mktemp)
+  t0=$(now_ms)
+  "$@" >"$LOGF" 2>&1 &
+  BUILD_PID=$!
+
+  if [ "$ANIM" -eq 1 ]; then
+    printf '\e[?25l'
+    while :; do
+      el=$(($(now_ms) - t0))
+      if kill -0 "$BUILD_PID" 2>/dev/null; then
+        running=1
+      else
+        running=0
+        [ -z "$tdone" ] && tdone=$el
+      fi
+      draw "$i" "${frames[i % 10]}" "Compiling" "$el"
+      # stay visible for at least MIN_MS, even if the compile was instant
+      if [ "$running" -eq 0 ] && [ "$el" -ge "$MIN_MS" ]; then break; fi
+      i=$((i + 1))
+      sleep 0.03
+    done
+    printf '\r\e[2K\e[?25h'
+  fi
+
+  wait "$BUILD_PID"; rc=$?
+  BUILD_PID=""
+  [ -z "$tdone" ] && tdone=$(($(now_ms) - t0))
+
+  if [ "$rc" -ne 0 ]; then
+    printf '  %s✗ Compilation failed%s\n' "$RED" "$R"
+    printf '    %s$ %s%s\n\n' "$D" "$*" "$R"
+    sed 's/^/    /' "$LOGF"
+    printf '\n'
+    exit "$rc"
+  fi
+
+  printf '  %s✓ Compiled%s %sin %s%s\n' "$GRN" "$R" "$D" "$(fmt_ms "$tdone")" "$R"
+  if [ -s "$LOGF" ]; then
+    printf '  %s⚠ warnings:%s\n' "$YEL" "$R"
+    sed "s/^/    ${D}/; s/\$/${R}/" "$LOGF"
+  fi
+}
+
+# launch <command...>: run the program inside an output frame
+launch() {
+  printf '  %s▸ output%s\n\n' "$B" "$R"
+  local t0 el rc
+  t0=$(now_ms)
+  "$@"
+  rc=$?
+  el=$(($(now_ms) - t0))
+  printf '\n'
+  rule
+  if [ "$rc" -eq 0 ]; then
+    printf '  %s✓ finished%s %sin %s%s\n\n' "$GRN" "$R" "$D" "$(fmt_ms "$el")" "$R"
+  else
+    printf '  %s✗ exited with code %d%s %sin %s%s\n\n' "$RED" "$rc" "$R" "$D" "$(fmt_ms "$el")" "$R"
+  fi
+  exit "$rc"
+}
+
+# ======================================================================
+#  go
+# ======================================================================
+header "$@"
+
+if [ "$pkg_mismatch" -eq 1 ]; then
+  printf '  %s⚠ package %s doesn'"'"'t match this folder, so classes go to ./%s%s\n' \
+    "$YEL" "$pkg" "$pkgpath" "$R"
+  printf '    %s(put the file in a .../%s folder to keep output beside it)%s\n' "$D" "${pkgpath%/}" "$R"
+fi
+
+if [ -n "$compile_tpl" ] && [ "$skip" -eq 0 ]; then
+  expand "$compile_tpl"
+  need_tool "${EXP[0]}"
+  [ "$ext" = java ] && java_check
+  build "$art" "${EXP[@]}"
+elif [ -n "$compile_tpl" ]; then
+  build "$art" true # --no-compile: only verifies the artifact exists
+fi
+
+expand "$run_tpl"
+need_tool "${EXP[0]}"
+launch "${EXP[@]}" "$@"
