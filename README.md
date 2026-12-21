@@ -54,7 +54,7 @@ run main.c --clean             # delete the compiled binary
 ```sh
 git clone https://github.com/Fifth-Charmation-of-a-Name/easy-script-runner
 cd easy-script-runner
-./install.sh
+bash ./install.sh
 ```
 
 This installs `run` to `~/.local/bin`, adds tab completion, and creates `~/.config/run/config`. Use `PREFIX=/usr/local sudo ./install.sh` for a system-wide install, and `./install.sh --uninstall` to remove it.
